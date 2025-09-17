@@ -1,0 +1,153 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15
+    container_name: telefantasy_db
+    environment:
+      POSTGRES_DB: telefantasybot
+      POSTGRES_USER: telefantasy_user
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-secure_password_here}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - telefantasy_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telefantasy_user -d telefantasybot"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Redis for caching and sessions
+  redis:
+    image: redis:7-alpine
+    container_name: telefantasy_redis
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-redis_password_here}
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - telefantasy_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # FastAPI Backend
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: telefantasy_api
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://telefantasy_user:${DATABASE_PASSWORD:-secure_password_here}@postgres:5432/telefantasybot
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-redis_password_here}@redis:6379/0
+      - REDIS_QUEUE_URL=redis://:${REDIS_PASSWORD:-redis_password_here}@redis:6379/1
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_WEBHOOK_URL=${TELEGRAM_WEBHOOK_URL}
+      - TELEGRAM_WEBHOOK_SECRET=${TELEGRAM_WEBHOOK_SECRET}
+      - API_SECRET_KEY=${API_SECRET_KEY}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
+      - STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - NOVITA_API_KEY=${NOVITA_API_KEY}
+      - NOVITA_BASE_URL=${NOVITA_BASE_URL:-https://api.novita.ai/v3}
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    ports:
+      - "8000:8000"
+    networks:
+      - telefantasy_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./api/logs:/app/logs
+
+  # Telegram Bot
+  bot:
+    build:
+      context: ./bot
+      dockerfile: Dockerfile
+    container_name: telefantasy_bot
+    environment:
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_WEBHOOK_URL=${TELEGRAM_WEBHOOK_URL}
+      - TELEGRAM_WEBHOOK_SECRET=${TELEGRAM_WEBHOOK_SECRET}
+      - API_URL=http://api:8000/api/v1
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    ports:
+      - "8080:8080"
+    networks:
+      - telefantasy_network
+    depends_on:
+      - api
+    restart: unless-stopped
+    volumes:
+      - ./bot/logs:/app/logs
+
+  # Background Worker
+  worker:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: telefantasy_worker
+    command: ["python", "worker.py"]
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://telefantasy_user:${DATABASE_PASSWORD:-secure_password_here}@postgres:5432/telefantasybot
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-redis_password_here}@redis:6379/0
+      - REDIS_QUEUE_URL=redis://:${REDIS_PASSWORD:-redis_password_here}@redis:6379/1
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - API_SECRET_KEY=${API_SECRET_KEY}
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    networks:
+      - telefantasy_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./api/logs:/app/logs
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: telefantasy_nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf
+      - ./infra/nginx/sites:/etc/nginx/sites-available
+      - ./infra/ssl:/etc/nginx/ssl
+    networks:
+      - telefantasy_network
+    depends_on:
+      - api
+      - bot
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+
+networks:
+  telefantasy_network:
+    driver: bridge
